@@ -12,7 +12,9 @@ import { useAlertsStore } from '../../store/alertsStore';
 import { tickEngine } from '../../services/tickEngine';
 import { useChartCoords } from '../../hooks/useChartCoords';
 import AlertOverlay from './AlertOverlay';
-import { TICKERS } from '../../types';
+import { TICKERS, type Operand } from '../../types';
+import { useIndicatorSeries, type ActiveIndicator } from '../../hooks/useIndicatorSeries';
+import { indicatorKey } from '../../services/indicators/colors';
 
 export default function ChartPane() {
   const containerRef = useRef<HTMLDivElement>(null);
@@ -30,6 +32,26 @@ export default function ChartPane() {
     () => alerts.filter((a) => a.ticker === ticker),
     [alerts, ticker],
   );
+
+  // Derive the indicators the chart needs from the alerts on this ticker.
+  // Auto-add → the user doesn't manage indicators separately; arming an
+  // alert that watches EMA(9) lights up the EMA(9) line on the chart.
+  const activeIndicators = useMemo<ActiveIndicator[]>(() => {
+    const seen = new Set<string>();
+    const out: ActiveIndicator[] = [];
+    const push = (o: Operand) => {
+      if (o.kind !== 'indicator') return;
+      const k = indicatorKey(o.id, o.params, o.field);
+      if (seen.has(k)) return;
+      seen.add(k);
+      out.push({ id: o.id, params: o.params, field: o.field });
+    };
+    for (const a of tickerAlerts) {
+      push(a.condition.left);
+      push(a.condition.right);
+    }
+    return out;
+  }, [tickerAlerts]);
 
   // Init chart once
   useEffect(() => {
@@ -124,6 +146,13 @@ export default function ChartPane() {
 
   const coords = useChartCoords(chartRef.current, candleRef.current, tickerAlerts, size);
 
+  // Render indicator lines + collect render metadata for the legend.
+  const indicatorRenders = useIndicatorSeries(
+    chartRef.current,
+    CANDLES[ticker],
+    activeIndicators,
+  );
+
   return (
     <div className="relative h-full w-full bg-bg flex flex-col">
       {/* Header */}
@@ -144,6 +173,28 @@ export default function ChartPane() {
           ))}
         </div>
         <div className="flex items-center gap-4">
+          {/* Indicator legend — one chip per active indicator. Auto-derived
+              from alerts on this ticker. */}
+          {indicatorRenders.length > 0 && (
+            <div className="flex items-center gap-1.5">
+              {indicatorRenders.map((r) => (
+                <div
+                  key={r.key}
+                  className="flex items-center gap-1.5 px-2 py-0.5 rounded bg-panel2 border border-border text-[10px] font-mono text-ink2"
+                  title={`${r.label}${r.lastValue !== undefined ? ` · ${r.lastValue.toFixed(2)}` : ''}`}
+                >
+                  <span
+                    className="w-2.5 h-0.5 rounded-sm"
+                    style={{ backgroundColor: r.color }}
+                  />
+                  <span>{r.label}</span>
+                  {r.lastValue !== undefined && (
+                    <span className="text-ink3">{r.lastValue.toFixed(2)}</span>
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
           <div className="flex items-baseline gap-2">
             <span className="text-ink2 text-xs uppercase tracking-wider">Last</span>
             <span className="text-ink font-mono text-lg">
@@ -157,8 +208,15 @@ export default function ChartPane() {
               let target = livePrice * 1.01;
               if (armed) {
                 const c = armed.condition;
-                if (c.kind === 'price_cross' || c.kind === 'price_cross_with_volume') {
-                  target = c.op === '>' ? c.value + 2 : c.value - 2;
+                // Pick a price that crosses if alert reduces to "price vs constant"
+                const priceLeft = c.left.kind === 'price';
+                const constRight = c.right.kind === 'constant' ? c.right.value : null;
+                const priceRight = c.right.kind === 'price';
+                const constLeft = c.left.kind === 'constant' ? c.left.value : null;
+                if (priceLeft && constRight !== null) {
+                  target = c.op === 'crosses_below' || c.op === 'lt' ? constRight - 2 : constRight + 2;
+                } else if (priceRight && constLeft !== null) {
+                  target = c.op === 'crosses_below' || c.op === 'lt' ? constLeft + 2 : constLeft - 2;
                 }
               }
               tickEngine.triggerNow(ticker, +target.toFixed(2), 2.3);

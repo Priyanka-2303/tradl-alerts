@@ -47,6 +47,7 @@ export default function AlertList() {
                   ? 'snoozed'
                   : 'armed'}
                 {a.source === 'suggestion' && ' · from AI'}
+                <span className="ml-1">· then {actionLabel(a.action)}</span>
               </div>
             </div>
             <div className="flex items-center gap-1">
@@ -101,10 +102,42 @@ function StatusDot({ status }: { status: Alert['status'] }) {
 
 function summary(a: Alert): string {
   const c = a.condition;
-  if (c.kind === 'price_cross') return `${c.op === '>' ? '>' : '<'} ₹${c.value}`;
-  if (c.kind === 'price_cross_with_volume')
-    return `${c.op === '>' ? '>' : '<'} ₹${c.value} vol ${c.volMultiplier}×`;
-  return 'OI buildup';
+  const left = describeOperand(c.left);
+  const right = describeOperand(c.right);
+  const op = opSymbol(c.op);
+  let s = `${left} ${op} ${right}`;
+  if (c.volumeGate) s += ` · vol ${c.volumeGate.multiplier}×`;
+  return s;
+}
+
+function describeOperand(o: Alert['condition']['left']): string {
+  if (o.kind === 'constant') return `₹${o.value}`;
+  if (o.kind === 'price') return 'price';
+  if (o.kind === 'volume') return 'vol';
+  const ps = o.params.length ? `(${o.params.join(',')})` : '';
+  return `${o.id}${ps}${o.field && o.field !== 'value' ? ' ' + o.field : ''}`;
+}
+
+function actionLabel(action: Alert['action']): string {
+  switch (action.kind) {
+    case 'notify_on_chart': return '🔔 notify';
+    case 'chain': return '🔗 chain';
+    case 'webhook': return '↗ webhook';
+    case 'mock_order': return `💼 ${action.side} ${action.qty}`;
+  }
+}
+
+function opSymbol(op: Alert['condition']['op']): string {
+  switch (op) {
+    case 'crosses_above': return '↗';
+    case 'crosses_below': return '↘';
+    case 'gt': return '>';
+    case 'lt': return '<';
+    case 'eq_within': return '≈';
+    case 'enters_range': return '⇲';
+    case 'exits_range': return '⇱';
+    case 'pct_change_gt': return 'Δ%';
+  }
 }
 
 function timeAgo(ts: number): string {

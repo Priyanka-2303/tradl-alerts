@@ -2,6 +2,9 @@ import { useEffect, useState } from 'react';
 import { AnimatePresence, motion } from 'framer-motion';
 import type { ChartCoord } from '../../hooks/useChartCoords';
 import { useAlertsStore } from '../../store/alertsStore';
+import type { Alert, Operand, Operator } from '../../types';
+import { INDICATORS, computeIndicator } from '../../services/indicators';
+import { CANDLES } from '../../data/candles';
 
 type Props = {
   coords: ChartCoord[];
@@ -96,16 +99,21 @@ export default function AlertOverlay({ coords, chartSize }: Props) {
         })}
       </svg>
 
-      {/* Alert chips on the right edge — solid, labeled, hard to miss */}
-      {coords.map((c) => {
-        if (c.y === null) return null;
+      {/* Alert chips on the right edge — solid, labeled, hard to miss.
+          For indicator-vs-indicator alerts (no horizontal price line) we
+          stack them at the top of the chart instead. */}
+      {coords.map((c, idx) => {
         const armed = c.alert.status === 'armed';
         const fired = c.alert.status === 'fired';
+        const indicatorAlertNoLine = !c.hasPriceLine;
+        const stackIdx = coords.filter((x, i) => i < idx && !x.hasPriceLine).length;
+        const top = c.y !== null ? c.y : 16 + stackIdx * 32;
+        if (c.y === null && !indicatorAlertNoLine) return null;
         return (
           <div
             key={`chip-${c.id}`}
             className="absolute right-0 -translate-y-1/2 pointer-events-auto"
-            style={{ top: c.y }}
+            style={{ top }}
           >
             <div
               className={`flex items-center gap-1.5 pl-2 pr-2.5 py-1 rounded-l-md text-[11px] font-mono shadow-lg ${
@@ -181,6 +189,39 @@ export default function AlertOverlay({ coords, chartSize }: Props) {
                 <div className="text-ink text-sm font-medium leading-snug">
                   {describePlaced(placed.alert)}
                 </div>
+                <div className="mt-1 text-[11px] text-ink3">
+                  Then: <span className="text-ink2">{actionLabel(placed.alert.action)}</span>
+                </div>
+                {(() => {
+                  const snap = snapshotPair(placed.alert);
+                  if (!snap) return null;
+                  return (
+                    <div className="mt-2 flex items-center gap-3 text-[11px]">
+                      <span>
+                        <span className="text-ink3">{snap.leftLabel}: </span>
+                        <span className="text-ink font-mono">{snap.leftValue}</span>
+                      </span>
+                      <span>
+                        <span className="text-ink3">{snap.rightLabel}: </span>
+                        <span className="text-ink font-mono">{snap.rightValue}</span>
+                      </span>
+                      {snap.gap !== null && (
+                        <span>
+                          <span className="text-ink3">gap: </span>
+                          <span className="text-ink font-mono">{snap.gap}</span>
+                        </span>
+                      )}
+                    </div>
+                  );
+                })()}
+                {edgeAlreadyPast(placed.alert) && (
+                  <div className="mt-2.5 rounded bg-bad/10 border border-bad/30 px-2 py-1.5 text-[11px] text-bad/90 leading-snug">
+                    Heads up — the condition is already true. This alert is
+                    edge-triggered, so it will fire only after the value swings
+                    back and crosses again. Use <span className="font-mono">{'>'} </span>
+                    or <span className="font-mono">{'<'}</span> for "fire while it is."
+                  </div>
+                )}
                 <div className="mt-3 flex items-center gap-2">
                   <button
                     onClick={() => setPlacedDismissed((s) => new Set(s).add(placed.id))}
@@ -266,26 +307,126 @@ export default function AlertOverlay({ coords, chartSize }: Props) {
   );
 }
 
-function describePlaced(a: ChartCoord['alert']): string {
-  const c = a.condition;
-  if (c.kind === 'price_cross') {
-    return `Will fire when ${a.ticker} ${c.op === '>' ? 'crosses above' : 'falls below'} ₹${c.value.toLocaleString('en-IN')}.`;
-  }
-  if (c.kind === 'price_cross_with_volume') {
-    return `Will fire when ${a.ticker} ${c.op === '>' ? 'crosses' : 'falls below'} ₹${c.value.toLocaleString('en-IN')} on ${c.volMultiplier}× ${c.volWindow}-day average volume.`;
-  }
-  return `Will fire on unusual OI buildup (${c.threshold}% above 5-day avg).`;
+function operandLabel(o: Operand, ticker?: string): string {
+  if (o.kind === 'constant') return `₹${o.value.toLocaleString('en-IN')}`;
+  if (o.kind === 'price') return ticker ? `${ticker} price` : 'price';
+  if (o.kind === 'volume') return 'volume';
+  const meta = INDICATORS[o.id];
+  const ps = o.params.length ? `(${o.params.join(',')})` : '';
+  const f = o.field && o.field !== 'value' ? ` ${o.field}` : '';
+  return `${meta.label}${ps}${f}`;
 }
 
-function labelFor(a: ChartCoord['alert']): string {
+function operatorLabel(op: Operator): string {
+  switch (op) {
+    case 'crosses_above': return 'crosses above';
+    case 'crosses_below': return 'crosses below';
+    case 'gt': return '>';
+    case 'lt': return '<';
+    case 'eq_within': return '≈';
+    case 'enters_range': return 'enters range';
+    case 'exits_range': return 'exits range';
+    case 'pct_change_gt': return 'changes by >';
+  }
+}
+
+function operatorSymbol(op: Operator): string {
+  switch (op) {
+    case 'crosses_above': return '↗';
+    case 'crosses_below': return '↘';
+    case 'gt': return '>';
+    case 'lt': return '<';
+    case 'eq_within': return '≈';
+    case 'enters_range': return '⇲';
+    case 'exits_range': return '⇱';
+    case 'pct_change_gt': return 'Δ%';
+  }
+}
+
+function actionLabel(action: Alert['action']): string {
+  switch (action.kind) {
+    case 'notify_on_chart': return '🔔 notify on chart';
+    case 'chain': return '🔗 chain another alert';
+    case 'webhook': return '↗ send webhook (mocked)';
+    case 'mock_order': return `💼 mock ${action.side} ${action.qty}`;
+  }
+}
+
+function describePlaced(a: Alert): string {
   const c = a.condition;
-  if (c.kind === 'price_cross') {
-    return `${c.op === '>' ? '▲' : '▼'} ₹${c.value.toLocaleString('en-IN')}`;
+  const left = operandLabel(c.left, a.ticker);
+  const right = operandLabel(c.right, a.ticker);
+  let s = `Will fire when ${left} ${operatorLabel(c.op)} ${right}`;
+  if (c.volumeGate) {
+    s += ` on ${c.volumeGate.multiplier}× ${c.volumeGate.windowDays}-day avg volume`;
   }
-  if (c.kind === 'price_cross_with_volume') {
-    return `${c.op === '>' ? '▲' : '▼'} ₹${c.value.toLocaleString('en-IN')} · vol ${c.volMultiplier}×`;
+  return s + '.';
+}
+
+function labelFor(a: Alert): string {
+  const c = a.condition;
+  // Compact label for the chip on the right edge of the chart line
+  const right = c.right.kind === 'constant'
+    ? `₹${c.right.value.toLocaleString('en-IN')}`
+    : operandLabel(c.right, a.ticker);
+  if (c.left.kind === 'price' || c.left.kind === 'volume') {
+    return `${operatorSymbol(c.op)} ${right}${c.volumeGate ? ` · vol ${c.volumeGate.multiplier}×` : ''}`;
   }
-  return `OI buildup`;
+  // Indicator-led: show full left so user knows what's tracked
+  const left = operandLabel(c.left, a.ticker);
+  return `${left} ${operatorSymbol(c.op)} ${right}`;
+}
+
+// Snapshot evaluation of an operand using the last known candle data.
+// Used to detect "edge alert placed when condition already holds."
+function snapshotOperand(o: Operand, ticker: Alert['ticker']): number {
+  if (o.kind === 'constant') return o.value;
+  const candles = CANDLES[ticker];
+  const last = candles[candles.length - 1];
+  if (o.kind === 'price') return last.close;
+  if (o.kind === 'volume') return last.volume;
+  const s = computeIndicator(candles, o.id, o.params, o.field);
+  return s[s.length - 1]?.value ?? NaN;
+}
+
+// Computes current values of both operands for the placement card. Lets
+// the user see what the alert is watching *right now* — so an indicator
+// alert isn't an abstraction, it has live numbers.
+function snapshotPair(a: Alert): {
+  leftLabel: string;
+  rightLabel: string;
+  leftValue: string;
+  rightValue: string;
+  gap: string | null;
+} | null {
+  const c = a.condition;
+  const l = snapshotOperand(c.left, a.ticker);
+  const r = snapshotOperand(c.right, a.ticker);
+  if (Number.isNaN(l) || Number.isNaN(r)) return null;
+  // Skip for pure "price vs constant" — the existing description already shows the constant.
+  if (c.left.kind === 'price' && c.right.kind === 'constant') return null;
+  if (c.left.kind === 'constant' && c.right.kind === 'price') return null;
+  return {
+    leftLabel: operandLabel(c.left, a.ticker),
+    rightLabel: operandLabel(c.right, a.ticker),
+    leftValue: fmt(l),
+    rightValue: fmt(r),
+    gap: r !== 0 ? `${(((l - r) / r) * 100).toFixed(2)}%` : null,
+  };
+}
+
+function fmt(n: number): string {
+  if (n >= 1000) return n.toLocaleString('en-IN', { maximumFractionDigits: 2 });
+  return n.toFixed(2);
+}
+
+function edgeAlreadyPast(a: Alert): boolean {
+  const c = a.condition;
+  if (c.op !== 'crosses_above' && c.op !== 'crosses_below') return false;
+  const l = snapshotOperand(c.left, a.ticker);
+  const r = snapshotOperand(c.right, a.ticker);
+  if (Number.isNaN(l) || Number.isNaN(r)) return false;
+  return c.op === 'crosses_above' ? l > r : l < r;
 }
 
 function cardPosition(c: ChartCoord, size: { w: number; h: number }) {

@@ -1,18 +1,29 @@
 import { useEffect, useState } from 'react';
 import type { IChartApi, ISeriesApi, SeriesType, Time } from 'lightweight-charts';
-import type { Alert } from '../types';
+import type { Alert, AlertCondition, Operand } from '../types';
 
 export type ChartCoord = {
   id: string;
   alert: Alert;
   x: number | null; // pixel x of fire (or chart right edge)
-  y: number | null; // pixel y of price line
+  y: number | null; // pixel y of price line, if alert resolves to a horizontal line
+  hasPriceLine: boolean; // false for indicator-vs-indicator alerts
 };
 
 /**
- * Sync alert price/time → pixel coordinates for the SVG overlay.
- * Re-runs on chart pan/zoom/resize so markers stick.
+ * If the condition reduces to "<price-like operand> compared to a constant",
+ * we can draw a single horizontal line at the constant. Otherwise (e.g.
+ * EMA(9) crosses EMA(20)) the alert isn't a horizontal line — handled by a
+ * different visual treatment.
  */
+function priceLineFor(c: AlertCondition | undefined): number | null {
+  if (!c?.left || !c?.op || !c?.right) return null;
+  const isPriceLike = (o: Operand) => o.kind === 'price' || o.kind === 'volume';
+  if (isPriceLike(c.left) && c.right.kind === 'constant') return c.right.value;
+  if (isPriceLike(c.right) && c.left.kind === 'constant') return c.left.value;
+  return null;
+}
+
 export function useChartCoords(
   chart: IChartApi | null,
   series: ISeriesApi<SeriesType> | null,
@@ -26,18 +37,14 @@ export function useChartCoords(
     const recompute = () => {
       const ts = chart.timeScale();
       const next: ChartCoord[] = alerts.map((a) => {
-        let price: number | null = null;
-        if (a.condition.kind === 'price_cross' || a.condition.kind === 'price_cross_with_volume') {
-          price = a.condition.value;
-        } else if (a.fireContext) {
-          price = a.fireContext.price;
-        }
+        const linePrice = priceLineFor(a.condition);
+        const firePrice = a.fireContext?.price;
+        const price = linePrice ?? firePrice ?? null;
         const y = price !== null ? series.priceToCoordinate(price) : null;
-        let x: number | null = null;
-        if (a.fireContext) {
-          x = ts.timeToCoordinate(a.fireContext.candleTime as Time);
-        }
-        return { id: a.id, alert: a, x, y };
+        const x = a.fireContext
+          ? ts.timeToCoordinate(a.fireContext.candleTime as Time)
+          : null;
+        return { id: a.id, alert: a, x, y, hasPriceLine: linePrice !== null };
       });
       setCoords(next);
     };

@@ -25,11 +25,23 @@ Every decision below maps back to Karan.
 Split layout: chat on the left, a **live structured "Alert preview" card** that fills in as the user types. The card has three states colored by parser confidence: `high` (green, "Create alert" enabled), `partial` (amber, shows what's missing), `low` (red, asks for a clearer phrasing).
 
 Supports three input shapes:
-1. **Expert syntax** — `Alert me when RELIANCE crosses 1450 with volume 2x 20-day avg`
+1. **Expert syntax** — `Alert me when EMA 9 crosses above EMA 20 on RELIANCE`, `TCS RSI 14 crosses above 70`, `RELIANCE crosses 1450 with volume 2x 20-day avg`
 2. **Hinglish** — `Reliance 1450 ke upar jaye toh batana`
 3. **Novice intent** — `Tell me if anything interesting happens with my portfolio today` → bot replies with three concrete, portfolio-grounded alerts the user can arm with one click each.
 
-### Why a live preview card, not a "send → bot replies with structured JSON"
+Backed by a **slot-aware suggestion row** — a single horizontal line of pills above the input. The row always shows the *next* valid choice — symbol first, then "what to watch" (price / EMA / SMA / RSI / MACD / volume), then operator (`crosses above`, `crosses below`, `>`, `<`, etc., each with an icon and a one-line hint), then "compare to" (another indicator, common levels for the chosen ticker, or a free number). Keyboard: `← → navigate`, `↵ / tab accept`, `esc close`. Mouse works too.
+
+### Why pills in a single line, not a vertical dropdown
+First version of this was a tall vertical list — looked like a "real" autocomplete, but it dominated the chat pane and felt like a *modal picker*: it implied the user had to pick something. The whole point is the opposite — these are **soft suggestions** the user can ignore. A horizontal pill row reads as a hint strip, not a form, takes one line, and never pushes the alert list or chat history out of view. Long lists scroll horizontally inside the row; the active pill stays in view but doesn't aggressively re-center.
+
+The keyboard model follows the visual: ← → for the pills (with caret-position guarding so left/right still moves the caret when there's text inside the input to navigate). Power users keep typing; novices arrow-key through; both produce the same structured alert.
+
+### Why the suggestion row sits next to free text, not as a separate form
+TradingView's alert builder is a modal full of dropdowns: Symbol → Condition → Action → Notification. It's powerful but it's a context switch — you stop conversing and start filling a form. I wanted the *power* of structured pickers without the *modality*. Solution: the input stays free-text, but as the user types, a single-line strip shows what's next. Experts blow past it by typing; novices arrow-key through it; both produce the same structured alert. The mental model is one input that knows what comes next, not "chat *or* form."
+
+Token-by-token suggestions also teach the user the system's vocabulary without a tutorial. Type "RELIANCE EMA 9" and the operator pills appear — the user learns operators *by seeing them as the next step*, not by reading docs.
+
+### Why a live preview card alongside the menu
 A chatbot that asks back-and-forth ("which ticker?" "above or below?") is a worse UX than a form for a structured task like this. But a form is a worse UX than free text for an *expressive* task like Karan's. The live preview is the resolution: the user types freely, sees the structure forming in real time, and confirms when it looks right. It uses the AI to *reduce* dialogue turns, not to perform conversation theatre.
 
 The confidence color is the trust signal — Karan can glance at it and know whether to hit Create or rephrase. No need to read the bot's words.
@@ -44,8 +56,39 @@ The deterministic parser proves the *interaction model*. Swapping in Claude/GPT 
 ### Why English + Hinglish dictionary, not Hindi NLU
 Hinglish is a dialect, not a language — most Indian retail traders type romanized Hindi mixed with English ("Reliance upar jaye toh batao"). A lookup table of ~12 high-frequency phrases (`upar jaye → crosses above`, `niche aaye → falls below`, `kal ka high → yesterday's high`, `batao → alert me`, etc.) covers the majority of intents I'd expect in this surface, runs deterministically, and ships in an afternoon. Devanagari Hindi NLU would need a real model. v1 = dictionary; v2 (post-PMF) = small fine-tune or LLM with constrained output.
 
+### Generalized condition model (the data backbone)
+Conditions started as three hand-written kinds (`price_cross`, `price_cross_with_volume`, `oi_buildup`). That worked for a demo but couldn't express *"EMA(9) crosses above EMA(20)"*. So I generalized:
+
+```ts
+type Operand = { kind: 'price' | 'volume' | 'constant' | 'indicator', … }
+type Operator = 'gt' | 'lt' | 'crosses_above' | 'crosses_below'
+              | 'eq_within' | 'enters_range' | 'exits_range' | 'pct_change_gt'
+type AlertCondition = { left: Operand, op: Operator, right: Operand,
+                        volumeGate?: { multiplier, windowDays } }
+```
+
+Every alert is now a binary expression. The same model handles `price > 1450`, `EMA(9) crosses_above EMA(20)`, `RSI(14) > 70`, `volume crosses_above 2x avg`. The autocomplete menu, the evaluator, and the visual treatment all read from this one shape, so adding a new indicator or operator is local.
+
+**Indicators** (EMA, SMA, RSI, MACD, Bollinger) live in `services/indicators/` as pure functions over the candle array — no UI dependencies, unit-testable, would move to a worker in production. Standard formulas (Wilder's smoothing for RSI, signal-EMA for MACD).
+
+**Trigger actions** are first-class too. Once the condition is complete, the suggestion strip switches to a `When it fires` slot with four pills:
+- 🔔 **Notify on chart** — default; drops the marker + context card we built in Surface 2.
+- 🔗 **Chain alert** — arms another alert when this one fires (for sequenced strategies).
+- ↗ **Send webhook** (mocked) — POST the fire context to a URL.
+- 💼 **Place mock order** — side + qty, no execution.
+
+The picked action threads through the draft into the armed alert and is visible in both the placement card (`Then: 🔔 notify on chart`) and the alert list row (`fired 0s ago · then ↗ webhook`). Only `notify_on_chart` actually executes in this prototype; the others arm with the right metadata so the *interaction* lands — proving the model carries through end-to-end. Borrowed directly from TradingView's Symbol → Condition → **Action** → Notification structure, but folded into the same conversational slot machine as everything else.
+
+### Indicators rendered on the chart (auto-derived from alerts)
+Indicator lines aren't a separate "studies" panel the user has to manage — they auto-appear from the alerts that need them. Arm an `EMA(9) crosses above EMA(20)` alert and both EMA lines paint on the chart with deterministic colors (amber for EMA(9), purple for EMA(20)). Remove the alert and the lines disappear. The chart only shows the user what they've already asked about, never noise.
+
+Each indicator gets a small chip in the chart header showing its name, color swatch, and **current value** (`— EMA(9) 1,603.95`). That gives users a live read on what the alert is watching — so an "EMA crossover" isn't an abstraction, it's two numbers with a visible gap. The placement card for indicator alerts goes further: it shows both operand values + the current gap percentage right under the description (`EMA(9): 1,603.95 · EMA(20): 1,597.28 · gap: 0.42%`).
+
+Implementation: `useIndicatorSeries` diffs the desired indicator list against the live `Map<key, ISeriesApi>` and creates / disposes line series accordingly. Pane placement is implicit from indicator metadata — price-scale indicators (EMA, SMA, Bollinger) overlay the main pane; oscillators (RSI, MACD) land on a sub-pane.
+
 ### What I deliberately left out
-- **Multi-turn dialogue.** No "OK, what threshold?" follow-ups. The preview card removes the need.
+- **Multi-turn dialogue.** No "OK, what threshold?" follow-ups. The preview card + autocomplete menu removes the need.
+- **Manual indicator "studies" panel.** Indicators auto-appear from alerts. A user-toggleable indicator manager would be the next iteration — easy to add since the underlying engine and color scheme are in place.
 - **Free-form chat history per ticker.** The chat is task-scoped (creating alerts), not a conversation log. Less UI clutter, less expectation that Tradl is a generic ChatGPT for stocks.
 - **Voice input.** Real product, not a prototype concern.
 
@@ -61,6 +104,11 @@ When Karan creates an alert, the chart reacts immediately — **placement and fi
 3. When the price crosses, the chart **comes alive at that exact spot**: line and chip turn accent-blue, a pulsing ring marker drops at the (price, time) intersection, the chart frame gets a subtle inner glow that fades out, and the **fire context card** anchors next to the marker — same shape as the placement card, blue instead of orange, populated with what fired and why (`Crossed above ₹1,450 · move 0.69%`, with stat tiles for price, volume ratio, move %). Buttons: Re-arm · Dismiss.
 
 If Karan was on a different ticker when the alert fired, the chart **auto-switches** so the moment isn't missed.
+
+### Continuous vs edge operators — and the "already past" safeguard
+The operator pills surface continuous operators first (`>` is above, `<` is below) and edge operators next (`↗ crosses above`, `↘ crosses below`). Most users typing "above" or "below" mean *"fire whenever it is"* — the continuous interpretation — not *"fire at the moment of crossing."* TradingView puts edge operators first; in our retail-trader test that produced a steady stream of "why didn't my alert fire?" — the answer being *"price was already past the line when you armed it."*
+
+So we (a) re-ordered the pills, and (b) detect that exact case at arm-time: if the user picks an edge operator and the condition is *already true* against the latest candle, the placement card surfaces a red note — *"Heads up — the condition is already true. This alert is edge-triggered, so it will fire only after the value swings back and crosses again. Use `>` or `<` for 'fire while it is.'"* — and points them at the right operator. Users learn the distinction at the moment it matters, not from a tooltip.
 
 ### Why the same card for both placement and fire
 The first version only popped a card on fire. Placement was just "a dashed line appears" — easy to miss in a busy chart, and Karan had to mentally verify "did my alert land where I asked?". Reusing the anchored card pattern for placement closes that loop: the chart reacts identically the moment an alert is created and the moment it fires. One pattern, two states (orange = waiting, blue = alive). Consistent visual language reduces cognitive load and lets us teach the user once.

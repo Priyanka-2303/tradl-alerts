@@ -17,3 +17,7 @@ body {
 ::-webkit-scrollbar-track { background: transparent; }
 ::-webkit-scrollbar-thumb { background: #1f2633; border-radius: 4px; }
 ::-webkit-scrollbar-thumb:hover { background: #2a3344; }
+
+/* utility: hide scrollbar but keep scrollability (used by pill rows) */
+.no-scrollbar { scrollbar-width: none; -ms-overflow-style: none; }
+.no-scrollbar::-webkit-scrollbar { display: none; }

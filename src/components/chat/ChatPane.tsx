@@ -1,16 +1,23 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { useChatStore } from '../../store/chatStore';
 import { useAlertsStore } from '../../store/alertsStore';
 import { isNoviceIntent, parse } from '../../services/parser';
 import AlertPreviewCard from './AlertPreviewCard';
-import type { AlertCondition } from '../../types';
+import SuggestionMenu from './SuggestionMenu';
+import { computeAutocomplete } from '../../services/autocomplete';
+import type { AlertCondition, TriggerAction } from '../../types';
 import SuggestionStrip from '../suggestions/SuggestionStrip';
+
+const armDefaults = {
+  action: { kind: 'notify_on_chart' as const } as TriggerAction,
+  frequency: 'once_per_bar' as const,
+};
 
 const STARTERS = [
   'Reliance 1450 ke upar jaye toh batana',
-  'Alert me when TCS crosses 3900 with volume 2x 20-day avg',
+  'Alert me when EMA 9 crosses above EMA 20 on RELIANCE',
+  'TCS RSI 14 crosses above 70',
   'Tell me if anything interesting happens with my portfolio today',
-  'INFY OI buildup',
 ];
 
 export default function ChatPane() {
@@ -19,7 +26,17 @@ export default function ChatPane() {
   const setSelectedTicker = useAlertsStore((s) => s.setSelectedTicker);
 
   const [input, setInput] = useState('');
+  const [menuOpen, setMenuOpen] = useState(false);
+  const [menuHi, setMenuHi] = useState(0);
+  const [inputFocused, setInputFocused] = useState(false);
+  // Picked from the action pill row. Can't live in `input` because actions
+  // aren't expressible as text — they're a separate dimension of the alert.
+  const [pendingAction, setPendingAction] = useState<TriggerAction | null>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
+  const inputRef = useRef<HTMLInputElement>(null);
+
+  const autocomplete = useMemo(() => computeAutocomplete(input), [input]);
+  const menuVisible = menuOpen && inputFocused && !isNoviceIntent(input);
 
   // Live parse as user types (debounced via state)
   useEffect(() => {
@@ -43,16 +60,20 @@ export default function ChatPane() {
     if (!text.trim()) return;
     send(text);
     setInput('');
+    // Action persists into the actual arm via reply.draft, then clears.
 
     if (isNoviceIntent(text)) {
       reply(
         "Looking at your portfolio, here are 3 alerts worth setting today:",
       );
-      // Push 3 canned drafts as separate messages
       setTimeout(() => {
         reply('1️⃣ RELIANCE crossing ₹1,450 (near a 20-session resistance you hold).', {
           ticker: 'RELIANCE',
-          condition: { kind: 'price_cross', op: '>', value: 1450 },
+          condition: {
+            left: { kind: 'price' },
+            op: 'crosses_above',
+            right: { kind: 'constant', value: 1450 },
+          },
           raw: text,
           confidence: 'high',
           missing: [],
@@ -60,29 +81,31 @@ export default function ChatPane() {
         });
       }, 350);
       setTimeout(() => {
-        reply('2️⃣ TCS falling below ₹3,800 (would put your position under cost).', {
+        reply('2️⃣ TCS EMA(9) crossing above EMA(20) — early trend signal.', {
           ticker: 'TCS',
-          condition: { kind: 'price_cross', op: '<', value: 3800 },
-          raw: text,
-          confidence: 'high',
-          missing: [],
-          preview: 'TCS falls below ₹3,800',
-        });
-      }, 700);
-      setTimeout(() => {
-        reply('3️⃣ INFY breakout: ₹1,680 with 1.5× volume.', {
-          ticker: 'INFY',
           condition: {
-            kind: 'price_cross_with_volume',
-            op: '>',
-            value: 1680,
-            volMultiplier: 1.5,
-            volWindow: 20,
+            left: { kind: 'indicator', id: 'EMA', params: [9] },
+            op: 'crosses_above',
+            right: { kind: 'indicator', id: 'EMA', params: [20] },
           },
           raw: text,
           confidence: 'high',
           missing: [],
-          preview: 'INFY crosses above ₹1,680 with vol 1.5× 20-day avg',
+          preview: 'TCS EMA(9) crosses above EMA(20)',
+        });
+      }, 700);
+      setTimeout(() => {
+        reply('3️⃣ INFY RSI(14) crossing above 70 — overbought confirmation.', {
+          ticker: 'INFY',
+          condition: {
+            left: { kind: 'indicator', id: 'RSI', params: [14] },
+            op: 'crosses_above',
+            right: { kind: 'constant', value: 70 },
+          },
+          raw: text,
+          confidence: 'high',
+          missing: [],
+          preview: 'INFY RSI(14) crosses above 70',
         });
       }, 1050);
       return;
@@ -109,15 +132,68 @@ export default function ChatPane() {
     addAlert({
       ticker: draft.ticker,
       condition: draft.condition as AlertCondition,
+      action: pendingAction ?? armDefaults.action,
+      frequency: armDefaults.frequency,
       source: 'user',
     });
     setSelectedTicker(draft.ticker);
     reply(`✅ Alert armed on ${draft.ticker}. I'll surface it on the chart.`);
     clearDraft();
     setInput('');
+    setPendingAction(null);
   };
 
   const showStarters = messages.length === 0;
+
+  // Accept current highlighted menu item
+  const acceptHighlighted = () => {
+    const it = autocomplete.items[menuHi];
+    if (!it) return;
+    applyMenuItem(it);
+  };
+
+  const applyMenuItem = (it: import('../../services/autocomplete').MenuItem) => {
+    if (it.applyToDraft?.action) setPendingAction(it.applyToDraft.action);
+    // Only mutate text if the item carries a textual insertion that differs
+    // from current input (action pills don't change the input text).
+    if (it.insertText !== input) {
+      setInput(it.insertText.endsWith(' ') ? it.insertText : it.insertText + ' ');
+    }
+    setMenuHi(0);
+    inputRef.current?.focus();
+  };
+
+  const onInputKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
+    if (!menuVisible) return;
+    // Horizontal pill row — left/right navigate. ArrowDown/Up also work
+    // for users who reach for the vertical arrows by habit.
+    if (e.key === 'ArrowRight' || e.key === 'ArrowDown') {
+      // Don't hijack ArrowRight if the caret isn't at the end of the input —
+      // the user probably wants to move the caret, not the pill cursor.
+      if (e.key === 'ArrowRight') {
+        const el = e.currentTarget;
+        if (el.selectionStart !== el.value.length) return;
+      }
+      e.preventDefault();
+      setMenuHi((i) => Math.min(autocomplete.items.length - 1, i + 1));
+    } else if (e.key === 'ArrowLeft' || e.key === 'ArrowUp') {
+      if (e.key === 'ArrowLeft') {
+        const el = e.currentTarget;
+        if (el.selectionStart !== 0) return;
+      }
+      e.preventDefault();
+      setMenuHi((i) => Math.max(0, i - 1));
+    } else if (e.key === 'Tab' || (e.key === 'Enter' && !e.shiftKey && autocomplete.items[menuHi])) {
+      const it = autocomplete.items[menuHi];
+      if (!it) return;
+      if (e.key === 'Enter' && autocomplete.nextSlot === 'frequency') return;
+      e.preventDefault();
+      acceptHighlighted();
+    } else if (e.key === 'Escape') {
+      e.preventDefault();
+      setMenuOpen(false);
+    }
+  };
 
   return (
     <div className="h-full flex flex-col bg-panel border-r border-border">
@@ -153,10 +229,13 @@ export default function ChatPane() {
                     addAlert({
                       ticker: m.draft.ticker,
                       condition: m.draft.condition as AlertCondition,
+                      action: pendingAction ?? armDefaults.action,
+                      frequency: armDefaults.frequency,
                       source: 'user',
                     });
                     setSelectedTicker(m.draft.ticker);
                     reply(`✅ Alert armed on ${m.draft.ticker}.`);
+                    setPendingAction(null);
                   }}
                 >
                   + Arm this
@@ -171,17 +250,41 @@ export default function ChatPane() {
         <AlertPreviewCard draft={draft} onConfirm={confirmDraft} onCancel={clearDraft} />
       </div>
 
+      {/* Autocomplete menu sits between the preview card and the input.
+          Anchored to the input so it never overflows the chat pane. */}
+      <div className="px-4">
+        <SuggestionMenu
+          state={autocomplete}
+          highlighted={menuHi}
+          onHighlight={setMenuHi}
+          onAccept={applyMenuItem}
+          onClose={() => setMenuOpen(false)}
+          visible={menuVisible}
+        />
+      </div>
+
       <form
         className="px-4 py-3 border-t border-border flex items-center gap-2"
         onSubmit={(e) => {
           e.preventDefault();
           submit(input);
+          setMenuOpen(false);
         }}
       >
         <input
+          ref={inputRef}
           value={input}
-          onChange={(e) => setInput(e.target.value)}
-          placeholder="Type an alert in EN, हिंदी, or Hinglish…"
+          onChange={(e) => {
+            setInput(e.target.value);
+            setMenuOpen(true);
+          }}
+          onFocus={() => {
+            setInputFocused(true);
+            setMenuOpen(true);
+          }}
+          onBlur={() => setInputFocused(false)}
+          onKeyDown={onInputKeyDown}
+          placeholder="Type an alert in EN, हिंदी, or Hinglish… (Tab to autocomplete)"
           className="flex-1 bg-panel2 border border-border rounded-md px-3 py-2 text-sm text-ink placeholder-ink3 focus:outline-none focus:border-accent/60"
         />
         <button
